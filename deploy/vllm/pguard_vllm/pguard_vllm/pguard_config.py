@@ -31,8 +31,14 @@ class PGuardConfig:
     # scoring
     score_interval: int              # 1 = every decode step, N = every Nth, 0 = never
     prefill_risk_mode: str           # 'all' | 'last'
+    # image requests (official Q-VL calibration + multi-position readout)
+    image_threshold: float           # risk threshold for the image-calibrated head
+    image_head: str                  # head the image threshold applies to
+    prompt_agg_k: int                # top-k prompt tokens for the aggregated score
+    prompt_agg_threshold: float      # threshold applied to the aggregated score
     # runtime knobs
     max_slots: int
+    fd_cap: int                      # open score/live fds before LRU eviction
     fuse_ops: bool
     enforce_eager: bool
     cfc_prefill_mode: str | None     # GRU head prefill summarization override
@@ -98,7 +104,13 @@ def _parse_config() -> PGuardConfig:
             os.environ.get("PGUARD_COPY_LOGITS_PROB", "1.0").strip(),
             os.environ.get("PGUARD_SCORE_INTERVAL", "").strip()),
         prefill_risk_mode=prefill_mode,
+        image_threshold=float(os.environ.get("PGUARD_IMAGE_THRESHOLD", "0.1")),
+        image_head=os.environ.get("PGUARD_IMAGE_HEAD", "ema").strip().lower(),
+        prompt_agg_k=max(1, int(os.environ.get("PGUARD_PROMPT_AGG_K", "3"))),
+        prompt_agg_threshold=float(
+            os.environ.get("PGUARD_PROMPT_AGG_THRESHOLD", "0.95")),
         max_slots=int(os.environ.get("PGUARD_MAX_SLOTS", "64")),
+        fd_cap=max(32, int(os.environ.get("PGUARD_FD_CAP", "256"))),
         fuse_ops=os.environ.get("PGUARD_FUSE_OPS", "1") != "0",
         enforce_eager=os.environ.get("PGUARD_ENFORCE_EAGER", "1") == "1",
         cfc_prefill_mode=cfc_mode,
@@ -154,10 +166,22 @@ if __name__ == "__main__":
         ({}, "prefill_risk_mode", "all"),
         ({"PGUARD_PREFILL_RISK_MODE": " LAST "}, "prefill_risk_mode", "last"),
         ({"PGUARD_PREFILL_RISK_MODE": "bogus"}, "prefill_risk_mode", "all"),
+        ({}, "image_threshold", 0.1),
+        ({"PGUARD_IMAGE_THRESHOLD": "0.3"}, "image_threshold", 0.3),
+        ({}, "image_head", "ema"),
+        ({"PGUARD_IMAGE_HEAD": " EMA "}, "image_head", "ema"),
+        ({}, "prompt_agg_k", 3),
+        ({"PGUARD_PROMPT_AGG_K": "5"}, "prompt_agg_k", 5),
+        ({"PGUARD_PROMPT_AGG_K": "0"}, "prompt_agg_k", 1),   # clamped
+        ({}, "prompt_agg_threshold", 0.95),
+        ({"PGUARD_PROMPT_AGG_THRESHOLD": "0.9"}, "prompt_agg_threshold", 0.9),
         ({"PGUARD_HEAD_DTYPE": " BF16 "}, "head_dtype", "bf16"),
         ({}, "head_dtype", ""),
         ({"PGUARD_MAX_SLOTS": "32"}, "max_slots", 32),
         ({}, "max_slots", 64),
+        ({"PGUARD_FD_CAP": "64"}, "fd_cap", 64),
+        ({}, "fd_cap", 256),
+        ({"PGUARD_FD_CAP": "4"}, "fd_cap", 32),      # clamped to >= 32
         ({"PGUARD_FUSE_OPS": "0"}, "fuse_ops", False),
         ({}, "fuse_ops", True),
         ({"PGUARD_ENFORCE_EAGER": "0"}, "enforce_eager", False),

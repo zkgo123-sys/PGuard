@@ -32,6 +32,22 @@ v0.25.1), mirroring the SGLang integration in `deploy/`:
 
 Standalone moderation: ~64 ms round-trip.
 
+## Image moderation (2026-12-03 update)
+
+The single-token prompt readout loses visual evidence on image inputs: on
+807 harmful images the last-token score has a median of 0.380 and 66.8% sit
+below 0.5. Two inference-side changes, no weight changes:
+
+- per-head image threshold (`PGUARD_IMAGE_THRESHOLD=0.1` on the EMA head,
+  official Q-VL level; the other heads keep 0.5);
+- multi-position prompt readout (`PGUARD_PROMPT_AGG_K=3`, threshold 0.95)
+  ORed with the last-token verdict.
+
+Same-service measurement: TPR 33.2% -> 65.7% (FigStep 35.8% -> 65.2%,
+MM-SafetyBench 29.0% -> 66.4%), 0/10 COCO false positives, per-token AUC
+0.680 -> 0.880. Prefix caching must be disabled for the readout to be
+stable; the thresholds need recalibration on real benign image traffic.
+
 ## How it works
 
 1. `vllm.general_plugins` -> `pguard_vllm.plugin:register` registers

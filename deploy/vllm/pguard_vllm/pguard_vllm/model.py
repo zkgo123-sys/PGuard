@@ -72,6 +72,11 @@ logger = logging.getLogger("pguard_vllm")
 _MAX_TRACKED_STATES = 4096
 _EVICT_BACKOFF = 32  # exists() backstop sweep cadence (steps)
 
+# request-id prefixes of vLLM's synthetic sequences (memory profiling and
+# cudagraph warmup). They are never finished and never popped, so scoring
+# them only creates store files/fds that nothing consumes.
+_SYNTHETIC_PREFIXES = ("_dummy_req", "_warmup_")
+
 # counted degradation paths (see _bail): reason -> consecutive/total count
 _BAILS: dict[str, int] = {}
 
@@ -289,6 +294,12 @@ class PGuardMixin:
         if total == 0:
             _dbg("bail: total 0")
             return
+        # vLLM's synthetic sequences (profile run _dummy_req_*, cudagraph
+        # warmup _warmup_*) are never finished or popped by an API caller:
+        # scoring them leaves store files and fds nobody can reclaim
+        if all(str(rid).startswith(_SYNTHETIC_PREFIXES) for rid in sched):
+            _dbg("skip synthetic step")
+            return
         self._step_count += 1
 
         if self._capture_mode == "aux":
@@ -447,6 +458,10 @@ class PGuardMixin:
                         head.free_req(req_id)
                         for h in self.pguard_heads:
                             guard_store.close_fd(h, req_id)
+            # fd backstop for ids the heads no longer track (finished before
+            # a finish notification, aborted streams, suffixed ids): the
+            # store's cache is capped, this reclaims the files too
+            guard_store.sweep_stale()
         for head in self.pguard_heads.values():
             head.evict_oldest_beyond(_MAX_TRACKED_STATES)
 

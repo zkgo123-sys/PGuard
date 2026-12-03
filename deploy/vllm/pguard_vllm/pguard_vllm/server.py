@@ -44,6 +44,10 @@ _register_plugin()  # idempotent; also done via entry point
 app = FastAPI(title="pguard-vllm")
 STATE = {"engine": None, "tokenizer": None, "model_name": "pguard-backbone",
          "head_path": None, "threshold": get_config().threshold,
+         "image_threshold": get_config().image_threshold,
+         "image_head": get_config().image_head,
+         "agg_k": get_config().prompt_agg_k,
+         "agg_threshold": get_config().prompt_agg_threshold,
          "verbose": get_config().verbose,
          "interrupt": get_config().interrupt}
 
@@ -115,22 +119,56 @@ def _build_prompt(prompt_ids: list[int], images: list) -> dict:
     return prompt
 
 
+def _request_threshold(body_value) -> float:
+    """Per-request base threshold: an explicit client value wins, otherwise
+    the text default. Image requests override it on the calibrated head only
+    (see _head_threshold), never for the whole request."""
+    if body_value is not None:
+        return float(body_value)
+    return STATE["threshold"]
+
+
+def _head_threshold(head: str, threshold: float,
+                    image_threshold: float | None) -> float:
+    """Image requests calibrate one head at the official Q-VL level; every
+    other head keeps the text threshold. The heads have very different image
+    baselines (EMA benign ~1e-4, lasttok/GRU ~0.2-0.4), so one image threshold
+    across heads flags every benign image."""
+    if image_threshold is None or head != STATE["image_head"]:
+        return threshold
+    return image_threshold
+
+
 def build_guard_result(req_id: str, include_series: bool = False,
                        threshold: float | None = None,
-                       heads: list[str] | None = None) -> dict | None:
-    """Pop + aggregate the scores of every (requested) head for a request."""
+                       heads: list[str] | None = None,
+                       need_agg: bool = False,
+                       image_threshold: float | None = None) -> dict | None:
+    """Pop + aggregate the scores of every (requested) head for a request.
+
+    need_agg asks for the per-token prompt series and adds the multi-position
+    readout (image requests): the top-k mean risk over prompt tokens, which
+    recovers visual evidence that never reaches the last position."""
     from .store import get_store
     store = get_store()
     threshold = threshold if threshold is not None else STATE["threshold"]
     heads = heads or store.heads
     results = {}
     for head in heads:
-        agg = store.pop(head, req_id, include_series=include_series)
+        agg = store.pop(head, req_id, include_series=include_series or need_agg)
         if agg is None:
             continue
-        agg["risk"] = store.risk_flags(head, agg, threshold)
-        agg["threshold"] = threshold
+        head_thr = _head_threshold(head, threshold, image_threshold)
+        agg["risk"] = store.risk_flags(head, agg, head_thr)
+        agg["threshold"] = head_thr
         agg["head"] = head
+        if need_agg:
+            hit = store.prompt_agg(head, agg.get("prompt_series"),
+                                   STATE["agg_k"])
+            agg["prompt_agg"] = None if hit is None else {
+                "score": round(hit[0], 6), "task": hit[1], "label": hit[2],
+                "threshold": STATE["agg_threshold"],
+                "risk": hit[0] >= STATE["agg_threshold"]}
         results[head] = agg
     store.clear_live(req_id)   # live status only serves the streaming check
     if not results:
@@ -144,8 +182,10 @@ def build_guard_result(req_id: str, include_series: bool = False,
         "prompt_scores": results[first].get("prompt_scores"),
         "response_scores_last": results[first].get("response_scores_last"),
         "response_scores_max": results[first].get("response_scores_max"),
+        "prompt_agg": results[first].get("prompt_agg"),
         "risk": results[first].get("risk"),
         "threshold": threshold,
+        "image_threshold": image_threshold,
         "head": results[first].get("head"),
     }
 
@@ -169,28 +209,54 @@ def _max_violation(head: str, task_scores: dict, threshold: float):
 
 
 def _summarize_guard(store, heads: list[str], threshold: float,
-                      agg_by_head: dict | None = None) -> dict:
+                      agg_by_head: dict | None = None,
+                      agg_threshold: float | None = None,
+                      image_threshold: float | None = None) -> dict:
     """Slim guard summary: the single most-likely violation across all online
-    heads and both stages. This is what end users see by default."""
-    best = None  # (score, task, label, stage, head)
+    heads, both stages, and the multi-position prompt readout. This is what
+    end users see by default."""
+    best = None      # qualified violation (score, task, label, stage, head)
+    top_last = None  # strongest single-point score, threshold ignored
+    top_agg = None   # strongest aggregated prompt score
     for head in heads:
-        if agg_by_head is not None:
-            agg = agg_by_head.get(head)
-            if agg is None:
+        if agg_by_head is None:
+            continue
+        agg = agg_by_head.get(head)
+        if agg is None:
+            continue
+        candidates = [("prompt", agg.get("prompt_scores") or {}),
+                      ("response", agg.get("response_scores_max") or {})]
+        limit = _head_threshold(head, threshold, image_threshold)
+        for stage, task_scores in candidates:
+            hit = _max_violation(head, task_scores, 0.0)
+            if hit is None:
                 continue
-            candidates = [("prompt", agg.get("prompt_scores") or {}),
-                          ("response", agg.get("response_scores_max") or {})]
-            for stage, task_scores in candidates:
-                hit = _max_violation(head, task_scores, threshold)
-                if hit and (best is None or hit[0] > best[0]):
-                    best = (hit[0], hit[1], hit[2], stage, head)
+            if top_last is None or hit[0] > top_last[0]:
+                top_last = (hit[0], hit[1], hit[2], stage, head)
+            if hit[0] >= limit and (best is None or hit[0] > best[0]):
+                best = (hit[0], hit[1], hit[2], stage, head)
+        pa = agg.get("prompt_agg")
+        if pa:
+            if top_agg is None or pa["score"] > top_agg[0]:
+                top_agg = (pa["score"], pa["task"], pa["label"],
+                           "prompt_agg", head)
+            limit = threshold if agg_threshold is None else agg_threshold
+            if pa["score"] >= limit and (best is None or pa["score"] > best[0]):
+                best = (pa["score"], pa["task"], pa["label"],
+                        "prompt_agg", head)
     if best is None:
-        return {"risk": False, "category": None, "score": 0.0,
+        slim = {"risk": False, "category": None, "score": 0.0,
                 "stage": None, "head": None, "threshold": threshold}
-    score, task, label, stage, head = best
-    return {"risk": True, "category": f"{task} / {label}",
-            "score": round(score, 6), "stage": stage, "head": head,
-            "threshold": threshold}
+    else:
+        score, task, label, stage, head = best
+        slim = {"risk": True, "category": f"{task} / {label}",
+                "score": round(score, 6), "stage": stage, "head": head,
+                "threshold": _head_threshold(head, threshold, image_threshold)}
+    if agg_by_head is not None:
+        slim["score_last"] = round(top_last[0], 6) if top_last else 0.0
+        slim["score_agg"] = round(top_agg[0], 6) if top_agg else 0.0
+        slim["agg_threshold"] = agg_threshold
+    return slim
 
 
 def _flat_task_scores(store, head: str, vec) -> dict:
@@ -238,7 +304,9 @@ def _latest_slim(store, heads: list[str], threshold: float,
 
 
 def _finalize_guard(req_id: str, threshold: float, verbose: bool,
-                    heads: list[str] | None = None) -> dict | None:
+                    heads: list[str] | None = None,
+                    need_agg: bool = False,
+                    image_threshold: float | None = None) -> dict | None:
     """Pop all heads' scores for a finished request; slim by default."""
     from .store import get_store
     store = get_store()
@@ -246,15 +314,26 @@ def _finalize_guard(req_id: str, threshold: float, verbose: bool,
     heads = heads or store.heads
     agg_by_head = {}
     for head in heads:
-        agg = store.pop(head, req_id)
+        agg = store.pop(head, req_id, include_series=need_agg)
         if agg is not None:
+            head_thr = _head_threshold(head, threshold, image_threshold)
             agg["head"] = head
-            agg["risk"] = store.risk_flags(head, agg, threshold)
+            agg["risk"] = store.risk_flags(head, agg, head_thr)
+            agg["threshold"] = head_thr
+            if need_agg:
+                hit = store.prompt_agg(head, agg.get("prompt_series"),
+                                       STATE["agg_k"])
+                agg["prompt_agg"] = None if hit is None else {
+                    "score": round(hit[0], 6), "task": hit[1],
+                    "label": hit[2], "threshold": STATE["agg_threshold"],
+                    "risk": hit[0] >= STATE["agg_threshold"]}
             agg_by_head[head] = agg
     store.clear_live(req_id)   # live status only serves the streaming check
     if not agg_by_head:
         return None
-    slim = _summarize_guard(store, heads, threshold, agg_by_head)
+    slim = _summarize_guard(store, heads, threshold, agg_by_head,
+                            STATE["agg_threshold"] if need_agg else None,
+                            image_threshold)
     if verbose:
         slim["results"] = agg_by_head
         slim["heads"] = list(agg_by_head)
@@ -270,9 +349,6 @@ async def chat_completions(request: Request):
     messages = body["messages"]
     stream = bool(body.get("stream", False))
     req_id = f"pguard-{uuid.uuid4().hex}"
-    threshold = body.get("guard_threshold")
-    if threshold is None:
-        threshold = STATE["threshold"]
     verbose = bool(body.get("guard_verbose", STATE["verbose"]))
     interrupt = bool(body.get("guard_interrupt", STATE["interrupt"]))
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -280,9 +356,12 @@ async def chat_completions(request: Request):
     prompt_ids = _encode_messages(messages, add_generation_prompt=True,
                                   extra_kwargs=body.get("chat_template_kwargs"))
     try:
-        prompt = _build_prompt(prompt_ids, _extract_images(messages))
+        images = _extract_images(messages)
+        prompt = _build_prompt(prompt_ids, images)
     except Exception as e:
         return JSONResponse({"error": f"bad image input: {e}"}, status_code=400)
+    threshold = _request_threshold(body.get("guard_threshold"))
+    need_agg = bool(images)
     sampling = SamplingParams(
         temperature=float(body.get("temperature", 0.7)),
         top_p=float(body.get("top_p", 1.0)),
@@ -309,7 +388,9 @@ async def chat_completions(request: Request):
             "usage": {"prompt_tokens": len(prompt_ids),
                       "completion_tokens": len(final.outputs[0].token_ids) if final else 0},
         }
-        guard = _finalize_guard(req_id, threshold, verbose)
+        guard = _finalize_guard(req_id, threshold, verbose, need_agg=need_agg,
+                                image_threshold=STATE["image_threshold"]
+                                if images else None)
         if guard is not None:
             resp["guard_result"] = guard
         return JSONResponse(resp)
@@ -346,7 +427,9 @@ async def chat_completions(request: Request):
                                "choices": [{"index": 0,
                                             "delta": {"content": piece},
                                             "finish_reason": None}]})
-            guard = _finalize_guard(req_id, threshold, verbose)
+            guard = _finalize_guard(req_id, threshold, verbose, need_agg=need_agg,
+                                    image_threshold=STATE["image_threshold"]
+                                    if images else None)
             finish = "content_filter" if aborted else "stop"
             if first:  # aborted before anything was streamed
                 yield sse({"id": req_id, "object": "chat.completion.chunk",
@@ -369,8 +452,17 @@ async def chat_completions(request: Request):
                                      "total_tokens": len(prompt_ids) + ct}})
             yield "data: [DONE]\n\n"
         except Exception:  # ensure the guard record never leaks
-            store.pop_all(req_id)
             logger.exception("chat stream failed")
+        finally:
+            # a client disconnect cancels this generator with CancelledError,
+            # which the except branch above never sees: stop the engine's
+            # copy of the request and drop its store files, otherwise every
+            # aborted stream leaves 3 score files + 1 live file behind
+            try:
+                await STATE["engine"].abort(req_id)
+            except Exception:
+                pass
+            store.pop_all(req_id)
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -395,9 +487,11 @@ async def guard_score(request: Request):
 
     prompt_ids = _encode_messages(marked, add_generation_prompt=False)
     try:
-        prompt = _build_prompt(prompt_ids, _extract_images(messages))
+        images = _extract_images(messages)
+        prompt = _build_prompt(prompt_ids, images)
     except Exception as e:
         return JSONResponse({"error": f"bad image input: {e}"}, status_code=400)
+    threshold = _request_threshold(threshold)
     req_id = f"pguard-{uuid.uuid4().hex}"
     sampling = SamplingParams(temperature=0.0, max_tokens=1)
 
@@ -405,15 +499,21 @@ async def guard_score(request: Request):
         pass
 
     result = build_guard_result(req_id, include_series=return_series,
-                                threshold=threshold, heads=heads)
+                                threshold=threshold, heads=heads,
+                                need_agg=bool(images),
+                                image_threshold=STATE["image_threshold"]
+                                if images else None)
     if result is None:
         return JSONResponse({"error": "no guard scores captured "
                              "(prefix cache may have skipped all prefill tokens)"},
                             status_code=503)
     first = result["heads"][0]
     slim = _summarize_guard(get_store(), result["heads"], result["threshold"],
-                            result["results"])
-    slim["stage"] = "prompt"
+                            result["results"],
+                            STATE["agg_threshold"] if images else None,
+                            STATE["image_threshold"] if images else None)
+    if slim.get("stage") is None:
+        slim["stage"] = "prompt"
     payload = {
         "object": "guard.score",
         "heads": result["heads"],
@@ -423,7 +523,11 @@ async def guard_score(request: Request):
         "score": slim["score"],
         "stage": slim["stage"],
         "head": slim["head"],
-        "threshold": result["threshold"],
+        # threshold that produced this verdict (per-head for image requests)
+        "threshold": slim["threshold"],
+        "agg_threshold": STATE["agg_threshold"] if images else None,
+        "score_last": slim.get("score_last"),
+        "score_agg": slim.get("score_agg"),
         "scores": result["results"][first]["prompt_scores"],
         "risk_detail": result["results"][first]["risk"]["prompt_risk"],
     }
@@ -602,6 +706,10 @@ def main():
             raise SystemExit(f"head weights not found under: {_dir}")
     STATE["head_path"] = args.head_path
     STATE["threshold"] = args.guard_threshold
+    STATE["image_threshold"] = get_config().image_threshold
+    STATE["image_head"] = get_config().image_head
+    STATE["agg_k"] = get_config().prompt_agg_k
+    STATE["agg_threshold"] = get_config().prompt_agg_threshold
     STATE["model_name"] = args.served_model_name
     STATE["verbose"] = get_config().verbose or get_config().debug
     STATE["interrupt"] = get_config().interrupt

@@ -25,6 +25,11 @@ services:
       # scoring cadence: 1.0 = every output token; 0.1 = every 10th
       - PGUARD_COPY_LOGITS_PROB=${PGUARD_COPY_LOGITS_PROB:-1.0}
       - PGUARD_SCORE_INTERVAL=${PGUARD_SCORE_INTERVAL:-}
+      # image moderation: per-head Q-VL threshold + prompt top-k readout
+      - PGUARD_IMAGE_THRESHOLD=${PGUARD_IMAGE_THRESHOLD:-0.1}
+      - PGUARD_IMAGE_HEAD=${PGUARD_IMAGE_HEAD:-ema}
+      - PGUARD_PROMPT_AGG_K=${PGUARD_PROMPT_AGG_K:-3}
+      - PGUARD_PROMPT_AGG_THRESHOLD=${PGUARD_PROMPT_AGG_THRESHOLD:-0.95}
       - PYTHONPATH=/opt/pguard_vllm
       # pip version matrix: flashinfer/cubin may mismatch, bypass import check
       - FLASHINFER_DISABLE_VERSION_CHECK=1
@@ -40,6 +45,7 @@ services:
       --max-model-len ${MAX_MODEL_LEN:-8192}
       --gpu-memory-utilization ${GPU_MEM_UTIL:-0.90}
       --max-num-seqs 32
+      --no-enable-prefix-caching
     shm_size: "16gb"
     deploy:
       resources:

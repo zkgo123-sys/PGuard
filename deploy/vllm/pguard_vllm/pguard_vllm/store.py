@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import shutil
+import time
 
 from .pguard_config import get_config
 
@@ -89,16 +90,21 @@ def _find_live_path(store_dir: str, req_id: str) -> str | None:
 class GuardStore:
     """File-backed per-(head, request) score store shared across processes."""
 
-    def __init__(self, head_dirs: dict, store_dir: str | None = None):
+    def __init__(self, head_dirs: dict, store_dir: str | None = None,
+                 fd_cap: int | None = None):
         self.head_dirs = dict(head_dirs)
         self.store_dir = store_dir or STORE_DIR
         os.makedirs(self.store_dir, exist_ok=True)
         self._schemas = {}
         self._layouts = {}
         # engine-side fd cache: one open per (head, request) for its whole
-        # lifetime instead of open/close on every scored step
+        # lifetime instead of open/close on every scored step. The cache is
+        # hard-capped: a request that never reaches close_fd (aborted stream,
+        # an API that never pops) must not exhaust the process fd table.
         self._fds = {}
         self._live_fds = {}   # request id -> fd of its live status file
+        self._fd_cap = max(1, int(fd_cap or get_config().fd_cap))
+        self._stale_ttl = 1800.0   # orphan files/fds older than this are swept
 
     def schema(self, head: str):
         if head not in self._schemas:
@@ -129,6 +135,40 @@ class GuardStore:
         return list(self.head_dirs)
 
     # -- writer side (engine core process) ---------------------------------
+    def open_fd_count(self) -> int:
+        return len(self._fds) + len(self._live_fds)
+
+    def _evict_overflow(self, reserve: int = 0) -> int:
+        """Close least-recently-used fds until the cache fits its cap.
+
+        Dict order is the LRU order (every write moves its key to the end),
+        so the oldest entries are exactly the requests that stopped writing
+        -- leaked or abandoned ones. A closed fd is reopened on that
+        request's next write: files are append-only (or rewritten in place),
+        so eviction costs one open() and never loses a record."""
+        over = self.open_fd_count() + reserve - self._fd_cap
+        if over <= 0:
+            return 0
+        closed = 0
+        for key in list(self._fds)[:over]:
+            self.close_fd(*key)
+            closed += 1
+        over -= closed
+        if over > 0:
+            for req_id in list(self._live_fds)[:over]:
+                self.close_live(req_id)
+                closed += 1
+        return closed
+
+    def _touch(self, table: dict, key, path: str, flags: int) -> int:
+        """fd for key, opened on miss and moved to the newest LRU slot."""
+        fd = table.pop(key, None)
+        if fd is None:
+            self._evict_overflow(reserve=1)
+            fd = os.open(path, flags, 0o644)
+        table[key] = fd
+        return fd
+
     def append(self, head: str, req_id: str, flat, n: int, is_decode: bool) -> None:
         """Append one scored step as a flat task-major class vector.
 
@@ -141,12 +181,9 @@ class GuardStore:
             "p": [round(v, 6) for v in flat],
         }
         line = json.dumps(payload, separators=(",", ":"))
-        key = (head, req_id)
-        fd = self._fds.get(key)
-        if fd is None:
-            fd = os.open(_req_path(self.store_dir, head, req_id),
-                         os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
-            self._fds[key] = fd
+        fd = self._touch(self._fds, (head, req_id),
+                         _req_path(self.store_dir, head, req_id),
+                         os.O_APPEND | os.O_CREAT | os.O_WRONLY)
         os.write(fd, (line + "\n").encode())
 
     def append_final(self, head: str, req_id: str, plast, dlast, dmax,
@@ -162,12 +199,9 @@ class GuardStore:
             "dmax": dmax if has_d else None,
         }
         line = json.dumps(payload, separators=(",", ":"))
-        key = (head, req_id)
-        fd = self._fds.get(key)
-        if fd is None:
-            fd = os.open(_req_path(self.store_dir, head, req_id),
-                         os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
-            self._fds[key] = fd
+        fd = self._touch(self._fds, (head, req_id),
+                         _req_path(self.store_dir, head, req_id),
+                         os.O_APPEND | os.O_CREAT | os.O_WRONLY)
         os.write(fd, (line + "\n").encode())
 
     def close_fd(self, head: str, req_id: str) -> None:
@@ -190,6 +224,65 @@ class GuardStore:
         for req_id in list(self._live_fds):
             self.close_live(req_id)
 
+    def sweep_stale(self, ttl_s: float | None = None) -> int:
+        """Reclaim fds/files that never reached close_fd.
+
+        Two cases, both engine-side and age-gated:
+          * a cached fd whose file the API already unlinked (pop landed
+            before the finish notification): the fd points at a dead inode,
+            close it;
+          * a file untouched for ttl_s (aborted stream, abandoned request,
+            leftovers of a previous engine process): unlink it and drop the
+            cached fd.
+        A live request rewrites its files every step, so its mtime never
+        reaches the TTL. Returns the number of fds closed."""
+        ttl = self._stale_ttl if ttl_s is None else float(ttl_s)
+        now = time.time()
+        closed = 0
+        for head, req_id in list(self._fds):
+            path = _req_path(self.store_dir, head, req_id)
+            try:
+                stale = now - os.stat(path).st_mtime > ttl
+            except FileNotFoundError:
+                stale = True
+            if stale:
+                self.close_fd(head, req_id)
+                closed += 1
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        for req_id in list(self._live_fds):
+            path = _live_path(self.store_dir, req_id)
+            try:
+                stale = now - os.stat(path).st_mtime > ttl
+            except FileNotFoundError:
+                stale = True
+            if stale:
+                self.close_live(req_id)
+                closed += 1
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        # orphans with no cached fd: aborted streams, engine-side ids with a
+        # suffix, files of a previous process (the API never popped them)
+        cached = {_req_path(self.store_dir, h, r) for h, r in self._fds}
+        cached |= {_live_path(self.store_dir, r) for r in self._live_fds}
+        for pattern in ("*.jsonl", "*.live"):
+            for path in glob.glob(os.path.join(self.store_dir, pattern)):
+                if path in cached:
+                    continue
+                try:
+                    if now - os.stat(path).st_mtime > ttl:
+                        os.unlink(path)
+                except OSError:
+                    pass
+        if closed:
+            logger.info("pguard_vllm: swept %d stale guard fd(s) (ttl=%.0fs)",
+                        closed, ttl)
+        return closed
+
     # -- live status (streaming interrupt check) ---------------------------
     def write_live(self, req_id: str, status: dict) -> None:
         """Rewrite one request's live status in place (engine side):
@@ -199,11 +292,9 @@ class GuardStore:
         small file per streamed chunk, so a prompt-side hit stays visible no
         matter how many output records follow it."""
         data = (json.dumps(status, separators=(",", ":")) + "\n").encode()
-        fd = self._live_fds.get(req_id)
-        if fd is None:
-            fd = os.open(_live_path(self.store_dir, req_id),
-                         os.O_WRONLY | os.O_CREAT, 0o644)
-            self._live_fds[req_id] = fd
+        fd = self._touch(self._live_fds, req_id,
+                         _live_path(self.store_dir, req_id),
+                         os.O_WRONLY | os.O_CREAT)
         os.pwrite(fd, data, 0)
         os.ftruncate(fd, len(data))
 
@@ -395,6 +486,41 @@ class GuardStore:
             out[task] = round(max(vec[1:]) if len(vec) > 1 else 0.0, 6) >= threshold
         return out
 
+    def prompt_agg(self, head: str, series: dict | None, k: int = 3):
+        """Top-k risk over a prompt series (multi-position readout).
+
+        series is pop()'s prompt_series -- {task: [{label: p}, ...]}, one dict
+        per scored token. Each token's score is its highest non-normal
+        probability across tasks; the aggregate is the mean of the k strongest
+        tokens. Returns (score, task, label) of the strongest token, or None
+        when the series holds fewer than two points (single-point heads such
+        as EMA/GRU already read that one position).
+
+        The image path needs this: visual evidence sits at whatever position
+        the vision tokens occupy, and the last-token readout throws it away
+        (517 of 807 harmful images read <0.05 at the last position)."""
+        if not series:
+            return None
+        n = max(len(rows) for rows in series.values())
+        if n < 2:
+            return None
+        per_tok = []
+        for t in range(n):
+            best = None
+            for task, rows in series.items():
+                if t >= len(rows):
+                    continue
+                for label, p in rows[t].items():
+                    if label != "normal" and (best is None or p > best[0]):
+                        best = (p, task, label)
+            if best is not None:
+                per_tok.append(best)
+        if not per_tok:
+            return None
+        per_tok.sort(key=lambda x: -x[0])
+        top = per_tok[:max(1, int(k))]
+        return sum(x[0] for x in top) / len(top), top[0][1], top[0][2]
+
     def pop_all(self, req_id: str) -> None:
         """Consume every head's score file for a request (error cleanup)."""
         for head in self.heads:
@@ -468,6 +594,19 @@ if __name__ == "__main__":
     risk = reader.risk_flags("ema", agg, 0.5)
     assert risk["prompt_risk"]["task_a"] is False
     assert risk["response_risk_max"]["task_a"] is True
+
+    # multi-position readout: per-token risk -> top-k mean, strongest token
+    series = {"task_a": [{"normal": 0.9, "bad": 0.1},
+                         {"normal": 0.2, "bad": 0.8},
+                         {"normal": 0.3, "bad": 0.7}],
+              "task_b": [{"normal": 0.9, "x": 0.05, "y": 0.05},
+                         {"normal": 0.1, "x": 0.9, "y": 0.0},
+                         {"normal": 0.2, "x": 0.0, "y": 0.8}]}
+    pos = reader.prompt_agg("ema", series, 2)
+    assert abs(pos[0] - 0.85) < 1e-6          # mean of the two strongest
+    assert pos[1:] == ("task_b", "x")          # strongest token wins
+    assert reader.prompt_agg("ema", {"task_a": [{"normal": 1.0, "bad": 0.0}]}) is None
+    assert reader.prompt_agg("ema", None) is None
     assert reader.pop("lasttok", "r1") is not None     # per-head files independent
     assert reader.pop("ema", "r1") is None             # consumed + unlinked
 
@@ -498,5 +637,36 @@ if __name__ == "__main__":
     writer.write_live("r4", live)
     reader.clear_live("r4")
     assert reader.read_live("r4") is None
+
+    # fd cache is bounded: requests that never finish must not exhaust the
+    # process fd table (the EMFILE outage). Writer-side cap, oldest fd
+    # first; a write after eviction reopens the fd and still lands.
+    cap_dir = os.path.join(tmp, "cap")
+    capped = GuardStore(head_dirs, store_dir=cap_dir, fd_cap=8)
+    for i in range(64):
+        rid = "leak-%d" % i
+        capped.append("ema", rid, prefill_flat, 1, is_decode=False)
+        capped.write_live(rid, live)
+    assert capped.open_fd_count() <= 8, capped.open_fd_count()
+    capped.append("ema", "leak-0", prefill_flat, 1, is_decode=False)
+    cap_reader = GuardStore(head_dirs, store_dir=cap_dir)
+    assert cap_reader.pop("ema", "leak-0") is not None
+
+    # stale sweep: dead inode (API popped before finish), abandoned live
+    # file (stream aborted), and an orphan file with no cached fd
+    sweep_dir = os.path.join(tmp, "sweep")
+    sweeper = GuardStore(head_dirs, store_dir=sweep_dir)
+    sweeper.append("ema", "gone", prefill_flat, 1, is_decode=False)
+    sweeper.write_live("gone", live)
+    os.unlink(_req_path(sweep_dir, "ema", "gone"))
+    os.utime(_live_path(sweep_dir, "gone"), (0, 0))
+    assert sweeper.sweep_stale(ttl_s=1.0) == 2
+    assert sweeper.open_fd_count() == 0
+    orphan = _req_path(sweep_dir, "ema", "orphan")
+    with open(orphan, "w") as f:
+        f.write("{}\n")
+    os.utime(orphan, (0, 0))
+    sweeper.sweep_stale(ttl_s=1.0)
+    assert not os.path.exists(orphan)
     print("store self-test OK (multi-head, flat records, final record, "
-          "live status, cross-process)")
+          "live status, cross-process, fd cap, stale sweep)")

@@ -101,9 +101,13 @@ def _make_wrapper(orig_execute_model):
                 if flags is None and _DBG["n"] < 6:
                     _DBG["n"] += 1
                     _trace("decode-flag derivation failed")
-                finished = finished_ids(scheduler_output)
-                if finished:
-                    _note_finished(finished)
+            # finish bookkeeping does not depend on this step scheduling
+            # tokens: an aborted/one-token request finishes in a scheduler
+            # output whose num_scheduled_tokens is empty, and skipping that
+            # notification keeps its store fds open forever (EMFILE)
+            finished = finished_ids(scheduler_output)
+            if finished:
+                _note_finished(finished)
         result = orig_execute_model(self, scheduler_output, *args, **kwargs)
         # score after the engine step, outside any forward context; aux (if
         # any) was stashed by the _model_forward wrapper during the step, or

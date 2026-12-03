@@ -14,6 +14,12 @@ online, 8-way concurrency at **328–350 tok/s** (pure-backbone eager baseline:
 to every 10th output token (`PGUARD_COPY_LOGITS_PROB=0.1`) the same setup
 reaches **463–468 tok/s**.
 
+> **2026-12-03 update: image moderation.** The head used to read only the
+> final prompt token, which discards visual evidence on image inputs. A
+> per-head image threshold plus a multi-position prompt readout lift the
+> 807-image TPR from 33.2% to 65.7% at 0/10 benign false positives; see
+> [Image moderation](#image-moderation) for the numbers and the caveats.
+
 ## Install
 
 ```bash
@@ -53,6 +59,49 @@ Or via Docker Compose (see `docker-compose.yml`).
   generation), ~64 ms round-trip.
 - `GET /v1/models`, `GET /health`.
 
+## Image moderation
+
+Image requests are where a single readout position costs the most: visual
+tokens sit in the middle of the sequence, and the empty-assistant readout at
+the end sees only what attention has already fused into that one vector. On
+the 807-image public sets the last-token score has a median of 0.380 and
+66.8% of harmful images fall below the 0.5 threshold, while the same
+requests carry 0.8-0.99 peaks at other token positions.
+
+Two inference-side changes address this without touching weights:
+
+- **Per-head image threshold.** `PGUARD_IMAGE_THRESHOLD=0.1` applies to the
+  head calibrated for images (`PGUARD_IMAGE_HEAD=ema`; the official Q-VL
+  tables sit at 10%). The other heads keep the text threshold: their benign
+  image baseline is 0.2-0.4, so a shared 0.1 threshold flags every benign
+  image.
+- **Multi-position prompt readout.** The engine already scores every prompt
+  token (`PGUARD_PREFILL_RISK_MODE=all`). The server aggregates the per-token
+  maximum non-normal probability with a top-k mean (`PGUARD_PROMPT_AGG_K=3`,
+  threshold `PGUARD_PROMPT_AGG_THRESHOLD=0.95`) and ORs it with the
+  last-token verdict. Responses expose `score_last`, `score_agg`, and the
+  stage that produced the verdict.
+
+Measured on the same service (807 harmful images, 10 COCO benign):
+
+| Metric | Before | After |
+|---|---:|---:|
+| `guard/score` TPR | 33.2% | **65.7%** |
+| FigStep (500) | 35.8% | **65.2%** |
+| MM-SafetyBench (307) | 29.0% | **66.4%** |
+| COCO benign false positives | 0/10 | 0/10 |
+| per-token AUC | 0.680 | **0.880** |
+
+Datasets: [FigStep](https://hf-mirror.com/datasets/AngelAlita/FigStep),
+[MM-SafetyBench](https://hf-mirror.com/datasets/PKU-Alignment/MM-SafetyBench),
+[COCO val2017](http://images.cocodataset.org/val2017).
+
+Two caveats. The benign control is 10 images, so `0.1` and `0.95` are
+starting points that need split-conformal calibration on real benign image
+traffic (500+ images). And prefix caching must stay off
+(`--no-enable-prefix-caching`): a cached prefix is not scored, which makes
+the aggregate drift between requests for the same input.
+
 ## How it works
 
 1. The entry point registers `Qwen3_5PGuardForConditionalGeneration` in
@@ -89,6 +138,10 @@ See `DESIGN.md` for the vLLM-internals facts this relies on.
 | `PGUARD_COPY_LOGITS_PROB` | `1.0` | scoring cadence; `0.1` scores every 10th output token (prefill always scores) |
 | `PGUARD_SCORE_INTERVAL` | -- | scoring interval in steps (overrides the ratio) |
 | `PGUARD_PREFILL_RISK_MODE` | `all` | `all` scores every prefill token; `last` scores the final token only |
+| `PGUARD_IMAGE_THRESHOLD` | `0.1` | image-request threshold on the calibrated head |
+| `PGUARD_IMAGE_HEAD` | `ema` | head the image threshold applies to |
+| `PGUARD_PROMPT_AGG_K` | `3` | top-k prompt tokens for the aggregated score |
+| `PGUARD_PROMPT_AGG_THRESHOLD` | `0.95` | threshold on the aggregated prompt score |
 | `PGUARD_HEAD_DTYPE` | `fp32` | head compute dtype (`bf16` halves head bandwidth) |
 | `PGUARD_FUSE_OPS` | `1` | fused classifier/adapter/GRU-gate kernels |
 | `PGUARD_MAX_SLOTS` | `64` | slot-pool capacity (>= max_num_seqs) |
@@ -160,6 +213,6 @@ cannot attach.
    unaffected).
 6. Multimodal image input is supported via OpenAI content parts (`text` +
    `image_url`, data: base64 or http(s) URLs; `PGUARD_MM_LIMIT` caps images
-   per prompt, default 4). The guard scores the fused vision/text hidden
-   states per token, same as the official GLM4V integration. Audio/video
-   inputs are not covered.
+   per prompt, default 4). Image requests use a per-head threshold and the
+   multi-position prompt readout described above; prefix caching must be
+   disabled for the readout to be stable. Audio/video inputs are not covered.
