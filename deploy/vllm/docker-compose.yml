@@ -31,6 +31,8 @@ services:
       - PGUARD_IMAGE_HEADS=${PGUARD_IMAGE_HEADS:-ema,lasttok}
       - PGUARD_PROMPT_AGG_K=${PGUARD_PROMPT_AGG_K:-3}
       - PGUARD_PROMPT_AGG_THRESHOLD=${PGUARD_PROMPT_AGG_THRESHOLD:-0.95}
+      - PGUARD_EMA_PREFILL_TOKENS=${PGUARD_EMA_PREFILL_TOKENS:-0}
+      - PGUARD_EMA_SAMPLE=${PGUARD_EMA_SAMPLE:-}
       - PYTHONPATH=/opt/pguard_vllm
       # pip version matrix: flashinfer/cubin may mismatch, bypass import check
       - FLASHINFER_DISABLE_VERSION_CHECK=1
