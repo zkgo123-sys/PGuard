@@ -31,6 +31,10 @@ class PGuardConfig:
     # scoring
     score_interval: int              # 1 = every decode step, N = every Nth, 0 = never
     prefill_risk_mode: str           # 'all' | 'last'
+    ema_prefill_tokens: bool         # score every prompt token on the EMA head
+    ema_sample_frac: float           # sampled prefill: dense prefix fraction
+    ema_sample_step: int             # sampled prefill: prefix stride (0 = off)
+    debug_curve: bool                # expose the per-token prompt risk curve
     # image requests (image-calibrated threshold + multi-position readout)
     image_threshold: float           # risk threshold for the image-calibrated head
     image_head: str                  # head the image threshold applies to
@@ -94,6 +98,18 @@ def _parse_config() -> PGuardConfig:
     if prefill_mode not in ("all", "last"):
         prefill_mode = "all"
     cfc_mode = os.environ.get("PGUARD_CFC_PREFILL_MODE", "").strip() or None
+    # sampled prompt scan: PGUARD_EMA_SAMPLE=prefix:<frac>:<step>
+    sample_frac, sample_step = 0.0, 0
+    spec = os.environ.get("PGUARD_EMA_SAMPLE", "").strip().lower()
+    if spec.startswith("prefix:"):
+        try:
+            _, frac_s, step_s = spec.split(":")
+            frac, step = float(frac_s), int(step_s)
+            if 0.0 < frac <= 1.0 and step >= 2:
+                sample_frac, sample_step = frac, step
+        except ValueError:
+            pass
+    ema_sample = (sample_frac, sample_step)
     return PGuardConfig(
         head_path=os.environ.get("PGUARD_HEAD_PATH") or None,
         head_subdir=os.environ.get("PGUARD_HEAD_SUBDIR") or None,
@@ -105,6 +121,11 @@ def _parse_config() -> PGuardConfig:
             os.environ.get("PGUARD_COPY_LOGITS_PROB", "1.0").strip(),
             os.environ.get("PGUARD_SCORE_INTERVAL", "").strip()),
         prefill_risk_mode=prefill_mode,
+        ema_prefill_tokens=os.environ.get("PGUARD_EMA_PREFILL_TOKENS",
+                                          "0") == "1",
+        ema_sample_frac=ema_sample[0],
+        ema_sample_step=ema_sample[1],
+        debug_curve=os.environ.get("PGUARD_DEBUG_CURVE", "0") == "1",
         image_threshold=float(os.environ.get("PGUARD_IMAGE_THRESHOLD", "0.1")),
         image_head=os.environ.get("PGUARD_IMAGE_HEAD", "ema").strip().lower(),
         image_heads=tuple(name.strip().lower() for name in
@@ -171,6 +192,14 @@ if __name__ == "__main__":
         ({}, "prefill_risk_mode", "all"),
         ({"PGUARD_PREFILL_RISK_MODE": " LAST "}, "prefill_risk_mode", "last"),
         ({"PGUARD_PREFILL_RISK_MODE": "bogus"}, "prefill_risk_mode", "all"),
+        ({}, "ema_prefill_tokens", False),
+        ({"PGUARD_EMA_PREFILL_TOKENS": "1"}, "ema_prefill_tokens", True),
+        ({}, "ema_sample_frac", 0.0),
+        ({}, "ema_sample_step", 0),
+        ({"PGUARD_EMA_SAMPLE": "prefix:0.34:2"}, "ema_sample_frac", 0.34),
+        ({"PGUARD_EMA_SAMPLE": "prefix:0.34:2"}, "ema_sample_step", 2),
+        ({"PGUARD_EMA_SAMPLE": "prefix:0.34:1"}, "ema_sample_step", 0),
+        ({"PGUARD_EMA_SAMPLE": "junk"}, "ema_sample_step", 0),
         ({}, "image_threshold", 0.1),
         ({"PGUARD_IMAGE_THRESHOLD": "0.3"}, "image_threshold", 0.3),
         ({}, "image_head", "ema"),
