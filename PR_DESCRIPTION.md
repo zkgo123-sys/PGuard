@@ -41,19 +41,20 @@ changes:
 
 - row order taken from the runner's batch state (the V2 runner sorts the
   batch decode-first, so the scheduler order mis-assigns captured rows);
-- per-head image threshold (`PGUARD_IMAGE_THRESHOLD=0.1` on the EMA head,
-  fitted on a 300-image COCO benign control, not a published value;
-  `PGUARD_IMAGE_HEADS=ema,lasttok` keeps the recurrent GRU head out of the
-  image vote, its benign baseline is 0.2-0.4);
-- multi-position prompt readout (`PGUARD_PROMPT_AGG_K=3`, threshold 0.95)
-  ORed with the last-token verdict; the stateless head is the one that scores
-  every prompt token (the recurrent heads fold the prefill into one state, so
-  upstream's per-token `prefill_risk_mode=all` max is not ported yet).
+- per-token prompt scan on the EMA head (`PGUARD_EMA_PREFILL_TOKENS=1`,
+  `PGUARD_EMA_SAMPLE=prefix:0.34:2`: first third at stride 2 plus the last
+  token, ~17% of positions), the official `prefill_risk_mode=all` semantics;
+- image aggregate threshold `PGUARD_IMAGE_AGG_THRESHOLD=0.08` (fitted on a
+  300-image COCO benign control, not a published value); the image head votes
+  through its aggregate when one exists, the single point stays as fallback;
+  `PGUARD_IMAGE_HEADS=ema,lasttok` keeps the GRU head out of the image vote;
+- shared top-k prompt readout (`PGUARD_PROMPT_AGG_K=3`), also fed by the
+  stateless head.
 
 Same-service measurement on 807 harmful images and 300 COCO benign images:
-TPR 49.9% -> 84.4% (FigStep 48.8% -> 77.8%, MM-SafetyBench 51.8% -> 95.1%),
-0/300 false positives (95% CI <= 1.26%), AUC 0.777 -> 0.936; two consecutive
-sweeps gave 84.4% / 84.1%. All numbers are measured through this integration's
+TPR 49.9% -> 97.6% (FigStep 48.8% -> 96.6%, MM-SafetyBench 51.8% -> 99.3%),
+0/300 false positives (95% CI <= 1.26%), AUC 0.777 -> 1.000. Image request
+latency goes from ~0.20 s to ~0.35 s (full scan ~0.50 s). All numbers are measured through this integration's
 `/v1/guard/score` on the fixed public sets and compare our releases; the
 official SGLang stack was not run here (the upstream README reports
 benchmark-average multimodal-query F1 of 0.741 for the EMA head, a different

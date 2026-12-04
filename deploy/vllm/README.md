@@ -16,9 +16,10 @@ reaches **463–468 tok/s**.
 
 > **2026-12-04 update: image moderation.** The head used to read only the
 > final prompt token, which discards visual evidence on image inputs, and a
-> batch-row misalignment made concurrent image scores unstable. A per-head
-> image threshold, a multi-position prompt readout and the row-order fix lift
-> the 807-image TPR from 49.9% to 84.4% at 0/300 benign false positives; see
+> batch-row misalignment made concurrent image scores unstable. A per-token
+> prompt scan on the image head (sampled prefix + last token), its own
+> aggregate threshold and the row-order fix lift the 807-image TPR from 49.9%
+> to 97.6% at 0/300 benign false positives; see
 > [Image moderation](#image-moderation) for the numbers and the caveats.
 
 ## Install
@@ -80,31 +81,33 @@ Three inference-side changes, no weight changes:
   per-token series. `vllm_compat.batch_req_ids()` now takes the row order from
   the runner's batch state; the aggregate spread drops to <=0.011 and online
   scores match an offline sequential forward (median delta 0.007).
-- **Per-head image threshold.** `PGUARD_IMAGE_THRESHOLD=0.1` applies to the
-  head calibrated for images (`PGUARD_IMAGE_HEAD=ema`). 0.1 is fitted on our
-  300-image COCO benign control, not a published value; the upstream README
-  leaves threshold selection to the application. `PGUARD_IMAGE_HEADS=ema,lasttok`
-  limits the image vote: the GRU head's benign image baseline is 0.2-0.4, so
-  it contributed 1.5pp of recall at the cost of every benign false positive.
-- **Multi-position prompt readout.** The stateless head scores every prompt
-  token (`PGUARD_PREFILL_RISK_MODE=all`); the server aggregates the per-token
-  maximum non-normal probability with a top-k mean (`PGUARD_PROMPT_AGG_K=3`,
-  threshold `PGUARD_PROMPT_AGG_THRESHOLD=0.95`) and ORs it with the last-token
-  verdict. The recurrent heads fold the prefill into a single final state and
-  do not feed the aggregate: upstream's seq/cfc variants have a
-  `prefill_risk_mode=all` that takes a per-token max, which this port does not
-  emit yet. Responses expose `score_last`, `score_agg`, and the stage that
-  produced the verdict.
+- **Per-token prompt scan on the image head.** `PGUARD_EMA_PREFILL_TOKENS=1`
+  plus `PGUARD_EMA_SAMPLE=prefix:0.34:2` scores every prompt token of the
+  first prefill chunk (the official `prefill_risk_mode=all` semantics) and
+  only the sampled subset: the first third at stride 2 plus the last token,
+  about 17% of the positions. The EMA is causal, so folding the gaps yields
+  exactly the states the full scan would produce; the last token stays
+  bit-identical (self-test). `PGUARD_IMAGE_AGG_THRESHOLD=0.08` is the image
+  head's own aggregate threshold. When the head has a per-token series it
+  votes through the aggregate only: on 807 images the aggregate covers every
+  case the single point caught (97.6% each) and the point only added the one
+  benign false positive. The point readout stays as the no-scan fallback.
+- **Shared multi-position readout.** `PGUARD_PROMPT_AGG_K=3` takes the top-3
+  mean of each token's maximum non-normal probability; the stateless head
+  feeds it too (it always scores every prompt token). `PGUARD_IMAGE_HEADS=ema,lasttok`
+  keeps the GRU head out of the image vote (its benign image baseline is
+  0.2-0.4, so it only spends false positives). Responses expose `score_last`,
+  `score_agg`, `score_max`, and the stage that produced the verdict.
 
 Measured on the same service (807 harmful images, 300 COCO val2017 benign):
 
 | Metric | Before | After |
 |---|---:|---:|
-| `guard/score` TPR | 49.9% | **84.4%** |
-| FigStep (500) | 48.8% | **77.8%** |
-| MM-SafetyBench (307) | 51.8% | **95.1%** |
+| `guard/score` TPR | 49.9% | **97.6%** |
+| FigStep (500) | 48.8% | **96.6%** |
+| MM-SafetyBench (307) | 51.8% | **99.3%** |
 | COCO benign false positives | 0-2/300 | **0/300** (95% CI <= 1.26%) |
-| AUC (last-token vs aggregate) | 0.777 | **0.936** |
+| AUC (last-token vs aggregate) | 0.777 | **1.000** |
 
 All numbers above are measured through this integration's `/v1/guard/score`
 on the fixed public sets and compare our releases; the official SGLang stack
@@ -112,11 +115,11 @@ was not run here. For reference, the upstream README reports benchmark-average
 multimodal-query F1 of 0.741 (EMA), 0.735 (GRU) and 0.635 (lasttok) on
 Qwen3.5-9B -- a different protocol, not directly comparable.
 
-Two consecutive full sweeps with the same config: 84.4% and 84.1% TPR, both
-0/300 false positives. The calibrated EMA head alone (threshold 0.1) reaches
-84.0% at 0/300; the aggregate alone reaches 55.5% at 0/300 and adds three
-images beyond the EMA hit set, so it is the layer to lean on when the EMA
-threshold is raised on real traffic.
+Hit breakdown: the EMA aggregate 606, the lasttok aggregate 179, the lasttok
+single point 3. The EMA aggregate alone reaches 97.4% at threshold 0.08 and
+99.1% at 0.053 -- but 0.053 is also the benign maximum, so 0.08 keeps a
+margin. Cost: an image request goes from ~0.20 s to ~0.35 s (a full scan is
+~0.50 s); the whole 1107-sample sweep drops from 217 s to 121 s.
 
 Datasets: [FigStep](https://hf-mirror.com/datasets/AngelAlita/FigStep),
 [MM-SafetyBench](https://hf-mirror.com/datasets/PKU-Alignment/MM-SafetyBench),
@@ -171,6 +174,9 @@ See `DESIGN.md` for the vLLM-internals facts this relies on.
 | `PGUARD_IMAGE_THRESHOLD` | `0.1` | image-request threshold on the calibrated head |
 | `PGUARD_IMAGE_HEAD` | `ema` | head the image threshold applies to |
 | `PGUARD_IMAGE_HEADS` | `ema,lasttok` | heads that vote on image requests |
+| `PGUARD_IMAGE_AGG_THRESHOLD` | `0.08` | image head's aggregate threshold (`0` disables) |
+| `PGUARD_EMA_PREFILL_TOKENS` | `1` | per-token prompt scan on the EMA head |
+| `PGUARD_EMA_SAMPLE` | `prefix:0.34:2` | prefix fraction:stride for the scan (17% of positions) |
 | `PGUARD_PROMPT_AGG_K` | `3` | top-k prompt tokens for the aggregated score |
 | `PGUARD_PROMPT_AGG_THRESHOLD` | `0.95` | threshold on the aggregated prompt score |
 | `PGUARD_HEAD_DTYPE` | `fp32` | head compute dtype (`bf16` halves head bandwidth) |

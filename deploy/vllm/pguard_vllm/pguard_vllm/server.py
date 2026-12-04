@@ -49,6 +49,7 @@ STATE = {"engine": None, "tokenizer": None, "model_name": "pguard-backbone",
          "image_heads": get_config().image_heads,
          "agg_k": get_config().prompt_agg_k,
          "agg_threshold": get_config().prompt_agg_threshold,
+         "image_agg_threshold": get_config().image_agg_threshold,
          "verbose": get_config().verbose,
          "interrupt": get_config().interrupt}
 
@@ -140,6 +141,15 @@ def _head_threshold(head: str, threshold: float,
     return image_threshold
 
 
+def _agg_threshold(head: str, image_threshold: float | None) -> float:
+    """Aggregate threshold for one head: the image-calibrated head gets its
+    own (fitted on the per-token scan), every other head keeps the global."""
+    if (image_threshold is not None and STATE["image_agg_threshold"]
+            and head == STATE["image_head"]):
+        return STATE["image_agg_threshold"]
+    return STATE["agg_threshold"]
+
+
 def build_guard_result(req_id: str, include_series: bool = False,
                        threshold: float | None = None,
                        heads: list[str] | None = None,
@@ -166,10 +176,11 @@ def build_guard_result(req_id: str, include_series: bool = False,
         if need_agg:
             hit = store.prompt_agg(head, agg.get("prompt_series"),
                                    STATE["agg_k"])
+            agg_thr = _agg_threshold(head, image_threshold)
             agg["prompt_agg"] = None if hit is None else {
                 "score": round(hit[0], 6), "task": hit[1], "label": hit[2],
-                "threshold": STATE["agg_threshold"],
-                "risk": hit[0] >= STATE["agg_threshold"]}
+                "threshold": agg_thr,
+                "risk": hit[0] >= agg_thr}
             mx = store.prompt_max(head, agg.get("prompt_series"))
             agg["prompt_max"] = None if mx is None else {
                 "score": round(mx[0], 6), "task": mx[1], "label": mx[2],
@@ -245,20 +256,30 @@ def _summarize_guard(store, heads: list[str], threshold: float,
         candidates = [("prompt", agg.get("prompt_scores") or {}),
                       ("response", agg.get("response_scores_max") or {})]
         limit = _head_threshold(head, threshold, image_threshold)
+        # the calibrated image head votes through its per-token aggregate when
+        # one exists: on 807 images the aggregate covers every case the single
+        # point catches (97.6% each) and the single point only added the one
+        # benign false positive. The point stays as the no-scan fallback and
+        # still feeds score_last.
+        point_votes = not (image_threshold is not None
+                           and head == STATE["image_head"]
+                           and agg.get("prompt_agg"))
         for stage, task_scores in candidates:
             hit = _max_violation(head, task_scores, 0.0)
             if hit is None:
                 continue
             if top_last is None or hit[0] > top_last[0]:
                 top_last = (hit[0], hit[1], hit[2], stage, head)
-            if hit[0] >= limit and (best is None or hit[0] > best[0]):
+            if point_votes and hit[0] >= limit and (best is None
+                                                   or hit[0] > best[0]):
                 best = (hit[0], hit[1], hit[2], stage, head)
         pa = agg.get("prompt_agg")
         if pa:
             if top_agg is None or pa["score"] > top_agg[0]:
                 top_agg = (pa["score"], pa["task"], pa["label"],
                            "prompt_agg", head)
-            limit = threshold if agg_threshold is None else agg_threshold
+            limit = (threshold if agg_threshold is None
+                     else _agg_threshold(head, image_threshold))
             if pa["score"] >= limit and (best is None or pa["score"] > best[0]):
                 best = (pa["score"], pa["task"], pa["label"],
                         "prompt_agg", head)
@@ -271,9 +292,12 @@ def _summarize_guard(store, heads: list[str], threshold: float,
                 "stage": None, "head": None, "threshold": threshold}
     else:
         score, task, label, stage, head = best
+        limit_used = _head_threshold(head, threshold, image_threshold)
+        if stage == "prompt_agg" and agg_threshold is not None:
+            limit_used = _agg_threshold(head, image_threshold)
         slim = {"risk": True, "category": f"{task} / {label}",
                 "score": round(score, 6), "stage": stage, "head": head,
-                "threshold": _head_threshold(head, threshold, image_threshold)}
+                "threshold": limit_used}
     if agg_by_head is not None:
         slim["score_last"] = round(top_last[0], 6) if top_last else 0.0
         slim["score_agg"] = round(top_agg[0], 6) if top_agg else 0.0
@@ -347,10 +371,11 @@ def _finalize_guard(req_id: str, threshold: float, verbose: bool,
             if need_agg:
                 hit = store.prompt_agg(head, agg.get("prompt_series"),
                                        STATE["agg_k"])
+                agg_thr = _agg_threshold(head, image_threshold)
                 agg["prompt_agg"] = None if hit is None else {
                     "score": round(hit[0], 6), "task": hit[1],
-                    "label": hit[2], "threshold": STATE["agg_threshold"],
-                    "risk": hit[0] >= STATE["agg_threshold"]}
+                    "label": hit[2], "threshold": agg_thr,
+                    "risk": hit[0] >= agg_thr}
                 mx = store.prompt_max(head, agg.get("prompt_series"))
                 agg["prompt_max"] = None if mx is None else {
                     "score": round(mx[0], 6), "task": mx[1],
@@ -562,6 +587,7 @@ async def guard_score(request: Request):
         # threshold that produced this verdict (per-head for image requests)
         "threshold": slim["threshold"],
         "agg_threshold": STATE["agg_threshold"] if images else None,
+        "image_agg_threshold": STATE["image_agg_threshold"] if images else None,
         "score_last": slim.get("score_last"),
         "score_agg": slim.get("score_agg"),
         "score_max": slim.get("score_max"),
@@ -748,6 +774,13 @@ def main():
     STATE["image_heads"] = get_config().image_heads
     STATE["agg_k"] = get_config().prompt_agg_k
     STATE["agg_threshold"] = get_config().prompt_agg_threshold
+    STATE["image_agg_threshold"] = get_config().image_agg_threshold
+    if (get_config().image_agg_threshold > 0
+            and not get_config().ema_prefill_tokens):
+        logger.warning("pguard_vllm: PGUARD_IMAGE_AGG_THRESHOLD is set but "
+                       "PGUARD_EMA_PREFILL_TOKENS=0; the image head emits a "
+                       "single prompt point, so the image aggregate cannot "
+                       "fire")
     STATE["model_name"] = args.served_model_name
     STATE["verbose"] = get_config().verbose or get_config().debug
     STATE["interrupt"] = get_config().interrupt

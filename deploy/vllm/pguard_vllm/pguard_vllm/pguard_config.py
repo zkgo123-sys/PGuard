@@ -41,6 +41,7 @@ class PGuardConfig:
     image_heads: tuple[str, ...]     # heads that vote on image requests
     prompt_agg_k: int                # top-k prompt tokens for the aggregated score
     prompt_agg_threshold: float      # threshold applied to the aggregated score
+    image_agg_threshold: float       # image head's own aggregate threshold (0=off)
     # runtime knobs
     max_slots: int
     fd_cap: int                      # open score/live fds before LRU eviction
@@ -135,6 +136,8 @@ def _parse_config() -> PGuardConfig:
         prompt_agg_k=max(1, int(os.environ.get("PGUARD_PROMPT_AGG_K", "3"))),
         prompt_agg_threshold=float(
             os.environ.get("PGUARD_PROMPT_AGG_THRESHOLD", "0.95")),
+        image_agg_threshold=float(
+            os.environ.get("PGUARD_IMAGE_AGG_THRESHOLD", "0.08")),
         max_slots=int(os.environ.get("PGUARD_MAX_SLOTS", "64")),
         fd_cap=max(32, int(os.environ.get("PGUARD_FD_CAP", "256"))),
         fuse_ops=os.environ.get("PGUARD_FUSE_OPS", "1") != "0",
@@ -212,6 +215,9 @@ if __name__ == "__main__":
         ({"PGUARD_PROMPT_AGG_K": "0"}, "prompt_agg_k", 1),   # clamped
         ({}, "prompt_agg_threshold", 0.95),
         ({"PGUARD_PROMPT_AGG_THRESHOLD": "0.9"}, "prompt_agg_threshold", 0.9),
+        ({}, "image_agg_threshold", 0.08),
+        ({"PGUARD_IMAGE_AGG_THRESHOLD": "0.06"}, "image_agg_threshold", 0.06),
+        ({"PGUARD_IMAGE_AGG_THRESHOLD": "0"}, "image_agg_threshold", 0.0),
         ({"PGUARD_HEAD_DTYPE": " BF16 "}, "head_dtype", "bf16"),
         ({}, "head_dtype", ""),
         ({"PGUARD_MAX_SLOTS": "32"}, "max_slots", 32),
