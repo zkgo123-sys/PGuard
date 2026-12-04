@@ -166,7 +166,7 @@ See `DESIGN.md` for the vLLM-internals facts this relies on.
 | `PGUARD_CAPTURE_MODE` | `aux` | `aux` (graph-safe) or `hooks` (eager only) |
 | `VLLM_USE_V2_MODEL_RUNNER` | `1` | use the V2 GPU model runner |
 | `PGUARD_COPY_LOGITS_PROB` | `1.0` | scoring cadence; `0.1` scores every 10th output token (prefill always scores) |
-| `PGUARD_SCORE_INTERVAL` | -- | scoring interval in steps (overrides the ratio) |
+| `PGUARD_SCORE_INTERVAL` | `2` | scoring interval in steps (overrides the ratio). `2` is the measured point: +29% throughput (389.6 vs 301.5 tok/s), 5.4% response-curve miss, p90 +3 tokens; the official cadence (10) misses 30% |
 | `PGUARD_PREFILL_RISK_MODE` | `all` | `all` scores every prefill token; `last` scores the final token only |
 | `PGUARD_IMAGE_THRESHOLD` | `0.1` | image-request threshold on the calibrated head |
 | `PGUARD_IMAGE_HEAD` | `ema` | head the image threshold applies to |
