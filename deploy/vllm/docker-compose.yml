@@ -25,7 +25,7 @@ services:
       # scoring cadence: 1.0 = every output token; 0.1 = every 10th
       - PGUARD_COPY_LOGITS_PROB=${PGUARD_COPY_LOGITS_PROB:-1.0}
       - PGUARD_SCORE_INTERVAL=${PGUARD_SCORE_INTERVAL:-}
-      # image moderation: per-head Q-VL threshold + prompt top-k readout
+      # image moderation: per-head image threshold + prompt top-k readout
       - PGUARD_IMAGE_THRESHOLD=${PGUARD_IMAGE_THRESHOLD:-0.1}
       - PGUARD_IMAGE_HEAD=${PGUARD_IMAGE_HEAD:-ema}
       - PGUARD_IMAGE_HEADS=${PGUARD_IMAGE_HEADS:-ema,lasttok}

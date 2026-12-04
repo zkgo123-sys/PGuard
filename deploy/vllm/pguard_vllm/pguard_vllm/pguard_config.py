@@ -31,7 +31,7 @@ class PGuardConfig:
     # scoring
     score_interval: int              # 1 = every decode step, N = every Nth, 0 = never
     prefill_risk_mode: str           # 'all' | 'last'
-    # image requests (official Q-VL calibration + multi-position readout)
+    # image requests (image-calibrated threshold + multi-position readout)
     image_threshold: float           # risk threshold for the image-calibrated head
     image_head: str                  # head the image threshold applies to
     image_heads: tuple[str, ...]     # heads that vote on image requests

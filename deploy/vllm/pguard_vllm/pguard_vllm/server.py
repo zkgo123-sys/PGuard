@@ -131,10 +131,10 @@ def _request_threshold(body_value) -> float:
 
 def _head_threshold(head: str, threshold: float,
                     image_threshold: float | None) -> float:
-    """Image requests calibrate one head at the official Q-VL level; every
-    other head keeps the text threshold. The heads have very different image
-    baselines (EMA benign ~1e-4, lasttok/GRU ~0.2-0.4), so one image threshold
-    across heads flags every benign image."""
+    """Image requests calibrate one head at a threshold fitted on benign
+    images; every other head keeps the text threshold. The heads have very
+    different image baselines (EMA benign ~1e-4, lasttok/GRU ~0.2-0.4), so one
+    image threshold across heads flags every benign image."""
     if image_threshold is None or head != STATE["image_head"]:
         return threshold
     return image_threshold
@@ -220,7 +220,8 @@ def _summarize_guard(store, heads: list[str], threshold: float,
 
     On image requests only the calibrated heads vote: the recurrent heads'
     image baseline sits at 0.2-0.4, so their single-point readout spends false
-    positives without adding recall (GRU: +0.2pp TPR, 2/300 benign flagged)."""
+    positives without adding recall (GRU: +1.5pp TPR, 0-2/300 benign
+    flagged across the two full sweeps)."""
     best = None      # qualified violation (score, task, label, stage, head)
     top_last = None  # strongest single-point score, threshold ignored
     top_agg = None   # strongest aggregated prompt score

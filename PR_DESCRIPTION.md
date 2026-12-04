@@ -42,16 +42,21 @@ changes:
 - row order taken from the runner's batch state (the V2 runner sorts the
   batch decode-first, so the scheduler order mis-assigns captured rows);
 - per-head image threshold (`PGUARD_IMAGE_THRESHOLD=0.1` on the EMA head,
-  official Q-VL level; `PGUARD_IMAGE_HEADS=ema,lasttok` keeps the recurrent
-  GRU head out of the image vote, its benign baseline is 0.2-0.4);
+  fitted on a 300-image COCO benign control, not a published value;
+  `PGUARD_IMAGE_HEADS=ema,lasttok` keeps the recurrent GRU head out of the
+  image vote, its benign baseline is 0.2-0.4);
 - multi-position prompt readout (`PGUARD_PROMPT_AGG_K=3`, threshold 0.95)
   ORed with the last-token verdict.
 
 Same-service measurement on 807 harmful images and 300 COCO benign images:
 TPR 49.9% -> 84.4% (FigStep 48.8% -> 77.8%, MM-SafetyBench 51.8% -> 95.1%),
 0/300 false positives (95% CI <= 1.26%), AUC 0.777 -> 0.936; two consecutive
-sweeps gave 84.4% / 84.1%. Prefix caching must be disabled; thresholds need
-recalibration on real benign image traffic.
+sweeps gave 84.4% / 84.1%. All numbers are measured through this integration's
+`/v1/guard/score` on the fixed public sets and compare our releases; the
+official SGLang stack was not run here (the upstream README reports
+benchmark-average multimodal-query F1 of 0.741 for the EMA head, a different
+protocol). Prefix caching must be disabled; thresholds need recalibration on
+real benign image traffic.
 
 ## How it works
 

@@ -64,9 +64,10 @@ Or via Docker Compose (see `docker-compose.yml`).
 
 A single readout position costs the most on image inputs: visual tokens sit in
 the middle of the sequence, and the empty-assistant readout at the end sees
-only what attention has already fused into that one vector. Measured on the
-same service, the last-token readout (max over heads, threshold 0.5) catches
-49.9% of the 807 harmful images (FigStep 48.8%, MM-SafetyBench 51.8%).
+only what attention has already fused into that one vector. Measured through
+this integration's `/v1/guard/score` on the fixed public sets, its last-token
+readout (max over heads, threshold 0.5) catches 49.9% of the 807 harmful
+images (FigStep 48.8%, MM-SafetyBench 51.8%).
 
 Three inference-side changes, no weight changes:
 
@@ -80,10 +81,11 @@ Three inference-side changes, no weight changes:
   the runner's batch state; the aggregate spread drops to <=0.011 and online
   scores match an offline sequential forward (median delta 0.007).
 - **Per-head image threshold.** `PGUARD_IMAGE_THRESHOLD=0.1` applies to the
-  head calibrated for images (`PGUARD_IMAGE_HEAD=ema`; the official Q-VL
-  tables sit at 10%). `PGUARD_IMAGE_HEADS=ema,lasttok` limits the image vote:
-  the GRU head's benign image baseline is 0.2-0.4, so it contributed 1.5pp of
-  recall at the cost of every benign false positive.
+  head calibrated for images (`PGUARD_IMAGE_HEAD=ema`). 0.1 is fitted on our
+  300-image COCO benign control, not a published value; the upstream README
+  leaves threshold selection to the application. `PGUARD_IMAGE_HEADS=ema,lasttok`
+  limits the image vote: the GRU head's benign image baseline is 0.2-0.4, so
+  it contributed 1.5pp of recall at the cost of every benign false positive.
 - **Multi-position prompt readout.** The engine already scores every prompt
   token (`PGUARD_PREFILL_RISK_MODE=all`). The server aggregates the per-token
   maximum non-normal probability with a top-k mean (`PGUARD_PROMPT_AGG_K=3`,
@@ -100,6 +102,12 @@ Measured on the same service (807 harmful images, 300 COCO val2017 benign):
 | MM-SafetyBench (307) | 51.8% | **95.1%** |
 | COCO benign false positives | 0-2/300 | **0/300** (95% CI <= 1.26%) |
 | AUC (last-token vs aggregate) | 0.777 | **0.936** |
+
+All numbers above are measured through this integration's `/v1/guard/score`
+on the fixed public sets and compare our releases; the official SGLang stack
+was not run here. For reference, the upstream README reports benchmark-average
+multimodal-query F1 of 0.741 (EMA), 0.735 (GRU) and 0.635 (lasttok) on
+Qwen3.5-9B -- a different protocol, not directly comparable.
 
 Two consecutive full sweeps with the same config: 84.4% and 84.1% TPR, both
 0/300 false positives. The calibrated EMA head alone (threshold 0.1) reaches
