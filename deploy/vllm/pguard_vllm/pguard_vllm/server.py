@@ -46,6 +46,7 @@ STATE = {"engine": None, "tokenizer": None, "model_name": "pguard-backbone",
          "head_path": None, "threshold": get_config().threshold,
          "image_threshold": get_config().image_threshold,
          "image_head": get_config().image_head,
+         "image_heads": get_config().image_heads,
          "agg_k": get_config().prompt_agg_k,
          "agg_threshold": get_config().prompt_agg_threshold,
          "verbose": get_config().verbose,
@@ -211,10 +212,15 @@ def _max_violation(head: str, task_scores: dict, threshold: float):
 def _summarize_guard(store, heads: list[str], threshold: float,
                       agg_by_head: dict | None = None,
                       agg_threshold: float | None = None,
-                      image_threshold: float | None = None) -> dict:
+                      image_threshold: float | None = None,
+                      image_heads: tuple[str, ...] | None = None) -> dict:
     """Slim guard summary: the single most-likely violation across all online
     heads, both stages, and the multi-position prompt readout. This is what
-    end users see by default."""
+    end users see by default.
+
+    On image requests only the calibrated heads vote: the recurrent heads'
+    image baseline sits at 0.2-0.4, so their single-point readout spends false
+    positives without adding recall (GRU: +0.2pp TPR, 2/300 benign flagged)."""
     best = None      # qualified violation (score, task, label, stage, head)
     top_last = None  # strongest single-point score, threshold ignored
     top_agg = None   # strongest aggregated prompt score
@@ -223,6 +229,9 @@ def _summarize_guard(store, heads: list[str], threshold: float,
             continue
         agg = agg_by_head.get(head)
         if agg is None:
+            continue
+        if (image_threshold is not None and image_heads
+                and head not in image_heads):
             continue
         candidates = [("prompt", agg.get("prompt_scores") or {}),
                       ("response", agg.get("response_scores_max") or {})]
@@ -333,7 +342,8 @@ def _finalize_guard(req_id: str, threshold: float, verbose: bool,
         return None
     slim = _summarize_guard(store, heads, threshold, agg_by_head,
                             STATE["agg_threshold"] if need_agg else None,
-                            image_threshold)
+                            image_threshold,
+                            STATE["image_heads"] if need_agg else None)
     if verbose:
         slim["results"] = agg_by_head
         slim["heads"] = list(agg_by_head)
@@ -511,7 +521,8 @@ async def guard_score(request: Request):
     slim = _summarize_guard(get_store(), result["heads"], result["threshold"],
                             result["results"],
                             STATE["agg_threshold"] if images else None,
-                            STATE["image_threshold"] if images else None)
+                            STATE["image_threshold"] if images else None,
+                            STATE["image_heads"] if images else None)
     if slim.get("stage") is None:
         slim["stage"] = "prompt"
     payload = {
@@ -708,6 +719,7 @@ def main():
     STATE["threshold"] = args.guard_threshold
     STATE["image_threshold"] = get_config().image_threshold
     STATE["image_head"] = get_config().image_head
+    STATE["image_heads"] = get_config().image_heads
     STATE["agg_k"] = get_config().prompt_agg_k
     STATE["agg_threshold"] = get_config().prompt_agg_threshold
     STATE["model_name"] = args.served_model_name

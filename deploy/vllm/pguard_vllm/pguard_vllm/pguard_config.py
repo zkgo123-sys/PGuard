@@ -34,6 +34,7 @@ class PGuardConfig:
     # image requests (official Q-VL calibration + multi-position readout)
     image_threshold: float           # risk threshold for the image-calibrated head
     image_head: str                  # head the image threshold applies to
+    image_heads: tuple[str, ...]     # heads that vote on image requests
     prompt_agg_k: int                # top-k prompt tokens for the aggregated score
     prompt_agg_threshold: float      # threshold applied to the aggregated score
     # runtime knobs
@@ -106,6 +107,10 @@ def _parse_config() -> PGuardConfig:
         prefill_risk_mode=prefill_mode,
         image_threshold=float(os.environ.get("PGUARD_IMAGE_THRESHOLD", "0.1")),
         image_head=os.environ.get("PGUARD_IMAGE_HEAD", "ema").strip().lower(),
+        image_heads=tuple(name.strip().lower() for name in
+                          os.environ.get("PGUARD_IMAGE_HEADS",
+                                         "ema,lasttok").split(",")
+                          if name.strip()),
         prompt_agg_k=max(1, int(os.environ.get("PGUARD_PROMPT_AGG_K", "3"))),
         prompt_agg_threshold=float(
             os.environ.get("PGUARD_PROMPT_AGG_THRESHOLD", "0.95")),
@@ -170,6 +175,9 @@ if __name__ == "__main__":
         ({"PGUARD_IMAGE_THRESHOLD": "0.3"}, "image_threshold", 0.3),
         ({}, "image_head", "ema"),
         ({"PGUARD_IMAGE_HEAD": " EMA "}, "image_head", "ema"),
+        ({}, "image_heads", ("ema", "lasttok")),
+        ({"PGUARD_IMAGE_HEADS": " ema , gru "}, "image_heads",
+         ("ema", "gru")),
         ({}, "prompt_agg_k", 3),
         ({"PGUARD_PROMPT_AGG_K": "5"}, "prompt_agg_k", 5),
         ({"PGUARD_PROMPT_AGG_K": "0"}, "prompt_agg_k", 1),   # clamped

@@ -28,6 +28,7 @@ services:
       # image moderation: per-head Q-VL threshold + prompt top-k readout
       - PGUARD_IMAGE_THRESHOLD=${PGUARD_IMAGE_THRESHOLD:-0.1}
       - PGUARD_IMAGE_HEAD=${PGUARD_IMAGE_HEAD:-ema}
+      - PGUARD_IMAGE_HEADS=${PGUARD_IMAGE_HEADS:-ema,lasttok}
       - PGUARD_PROMPT_AGG_K=${PGUARD_PROMPT_AGG_K:-3}
       - PGUARD_PROMPT_AGG_THRESHOLD=${PGUARD_PROMPT_AGG_THRESHOLD:-0.95}
       - PYTHONPATH=/opt/pguard_vllm

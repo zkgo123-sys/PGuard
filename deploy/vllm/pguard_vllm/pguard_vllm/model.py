@@ -66,6 +66,7 @@ import torch
 from .heads import build_head_from_checkpoint, resolve_head_dtype
 from .pguard_config import get_config
 from .store import get_store, resolve_head_dirs
+from .vllm_compat import batch_req_ids
 
 logger = logging.getLogger("pguard_vllm")
 
@@ -274,7 +275,8 @@ class PGuardMixin:
                                inputs_embeds, **kwargs)
 
     # -- scoring dispatch (called from patch_runner after the engine step) --
-    def run_guard_step(self, sched: dict, flags: list | None, aux) -> None:
+    def run_guard_step(self, sched: dict, flags: list | None, aux,
+                       runner=None) -> None:
         def _dbg(msg):
             if get_config().trace_guard:
                 try:
@@ -332,12 +334,37 @@ class PGuardMixin:
 
         if flags is None or len(flags) != len(sched):
             flags = self._decode_flags(list(sched.keys()), list(sched.values()))
+        # Model-input row order. The runner reorders the batch (V2: decode
+        # first, ascending scheduled count), so the scheduler dict order is
+        # wrong whenever a step mixes a partial prefill chunk with full rows.
+        flag_of = dict(zip(list(sched), flags))
+        order = batch_req_ids(runner)
+        if order:
+            order = [rid for rid in order if rid in sched]
+            if len(order) != len(sched) or len(set(order)) != len(order):
+                order = None
+        if not order:
+            order = list(sched)
+
+        if get_config().trace_guard:
+            # diagnostics only: per-request first/last-token feature probes,
+            # equal for identical prompts iff the row slicing is aligned
+            probes, off = [], 0
+            for rid in order:
+                n = sched[rid]
+                f0 = feats_all[0, off, :2].tolist()
+                fl = feats_all[0, off + n - 1, :2].tolist()
+                probes.append("%s n=%d head=[%.2f,%.2f] tail=[%.2f,%.2f]"
+                              % (str(rid)[-6:], n, f0[0], f0[1], fl[0], fl[1]))
+                off += n
+            _dbg("probe " + " | ".join(probes))
+
         prefill_rows, decode_rows = [], []
         start = 0
-        for (req_id, n), is_dec in zip(sched.items(), flags):
-            sl = slice(start, start + n)
-            feats = feats_all[:, sl, :]  # (C_union, n, H)
-            if is_dec:
+        for req_id in order:
+            n = sched[req_id]
+            feats = feats_all[:, start:start + n, :]  # (C_union, n, H)
+            if flag_of.get(req_id, False):
                 decode_rows.append((req_id, feats))
             else:
                 prefill_rows.append((req_id, feats))

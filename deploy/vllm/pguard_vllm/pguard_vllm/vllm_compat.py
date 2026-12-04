@@ -131,6 +131,29 @@ def scheduled_token_counts(scheduler_output) -> dict | None:
         return None
 
 
+def batch_req_ids(runner) -> list[str] | None:
+    """Request ids in model-input row order for the step that just ran.
+
+    num_scheduled_tokens is a *scheduler* dict; the runner lays the input rows
+    out in its own order: the V2 runner sorts decode-first, i.e. ascending by
+    scheduled count (gpu/model_runner.prepare_inputs), and the legacy runner
+    follows its InputBatch, which condenses slots when requests finish. Slicing
+    captured rows by the scheduler order therefore shifts requests whenever a
+    step mixes a partial prefill chunk with full ones -- every later request in
+    the batch gets scored on its neighbour's tokens. Reading the batch state is
+    the only rule that stays right across both runners."""
+    for path in (("execute_model_state", "input_batch"), ("input_batch",)):
+        obj = runner
+        for attr in path:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                break
+        ids = list(getattr(obj, "req_ids", None) or [])
+        if ids:
+            return ids
+    return None
+
+
 def decode_flags(scheduler_output, counts: dict) -> list[bool] | None:
     """Per-row True=decode, derived without GPU syncs: a request is decoding
     once num_computed_tokens >= prompt_len (the runner's own is_prefilling
@@ -244,8 +267,28 @@ def report() -> dict:
     return out
 
 
+def _selftest_row_order() -> None:
+    class _Batch:
+        req_ids = ["b", "a"]
+
+    class _State:
+        input_batch = _Batch()
+
+    class _V2:
+        execute_model_state = _State()
+
+    class _Legacy:
+        input_batch = _Batch()
+
+    assert batch_req_ids(_V2()) == ["b", "a"]
+    assert batch_req_ids(_Legacy()) == ["b", "a"]
+    assert batch_req_ids(object()) is None
+    assert batch_req_ids(None) is None
+
+
 def self_check() -> int:
     """0 = the installed vLLM exposes everything the patch needs."""
+    _selftest_row_order()
     rep = report()
     print("vLLM version:      ", rep["vllm_version"])
     print("compat profile:    ", rep["profile"])

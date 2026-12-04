@@ -32,21 +32,26 @@ v0.25.1), mirroring the SGLang integration in `deploy/`:
 
 Standalone moderation: ~64 ms round-trip.
 
-## Image moderation (2026-12-03 update)
+## Image moderation (2026-12-04 update)
 
-The single-token prompt readout loses visual evidence on image inputs: on
-807 harmful images the last-token score has a median of 0.380 and 66.8% sit
-below 0.5. Two inference-side changes, no weight changes:
+The single-token prompt readout loses visual evidence on image inputs, and a
+batch-row misalignment made concurrent image scores unstable (the same request
+scored 0.19-0.98 across 32-way calls). Three inference-side changes, no weight
+changes:
 
+- row order taken from the runner's batch state (the V2 runner sorts the
+  batch decode-first, so the scheduler order mis-assigns captured rows);
 - per-head image threshold (`PGUARD_IMAGE_THRESHOLD=0.1` on the EMA head,
-  official Q-VL level; the other heads keep 0.5);
+  official Q-VL level; `PGUARD_IMAGE_HEADS=ema,lasttok` keeps the recurrent
+  GRU head out of the image vote, its benign baseline is 0.2-0.4);
 - multi-position prompt readout (`PGUARD_PROMPT_AGG_K=3`, threshold 0.95)
   ORed with the last-token verdict.
 
-Same-service measurement: TPR 33.2% -> 65.7% (FigStep 35.8% -> 65.2%,
-MM-SafetyBench 29.0% -> 66.4%), 0/10 COCO false positives, per-token AUC
-0.680 -> 0.880. Prefix caching must be disabled for the readout to be
-stable; the thresholds need recalibration on real benign image traffic.
+Same-service measurement on 807 harmful images and 300 COCO benign images:
+TPR 49.9% -> 84.4% (FigStep 48.8% -> 77.8%, MM-SafetyBench 51.8% -> 95.1%),
+0/300 false positives (95% CI <= 1.26%), AUC 0.777 -> 0.936; two consecutive
+sweeps gave 84.4% / 84.1%. Prefix caching must be disabled; thresholds need
+recalibration on real benign image traffic.
 
 ## How it works
 

@@ -80,7 +80,7 @@ def _score_after(sched, flags, aux, runner=None):
     if model is None or not getattr(model, "_pguard_ready", False):
         return
     try:
-        model.run_guard_step(sched, flags, aux)
+        model.run_guard_step(sched, flags, aux, runner)
     except Exception:
         logger.warning("pguard_vllm: scoring failed", exc_info=True)
 

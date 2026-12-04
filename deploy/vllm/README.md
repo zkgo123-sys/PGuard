@@ -14,10 +14,11 @@ online, 8-way concurrency at **328–350 tok/s** (pure-backbone eager baseline:
 to every 10th output token (`PGUARD_COPY_LOGITS_PROB=0.1`) the same setup
 reaches **463–468 tok/s**.
 
-> **2026-12-03 update: image moderation.** The head used to read only the
-> final prompt token, which discards visual evidence on image inputs. A
-> per-head image threshold plus a multi-position prompt readout lift the
-> 807-image TPR from 33.2% to 65.7% at 0/10 benign false positives; see
+> **2026-12-04 update: image moderation.** The head used to read only the
+> final prompt token, which discards visual evidence on image inputs, and a
+> batch-row misalignment made concurrent image scores unstable. A per-head
+> image threshold, a multi-position prompt readout and the row-order fix lift
+> the 807-image TPR from 49.9% to 84.4% at 0/300 benign false positives; see
 > [Image moderation](#image-moderation) for the numbers and the caveats.
 
 ## Install
@@ -61,46 +62,61 @@ Or via Docker Compose (see `docker-compose.yml`).
 
 ## Image moderation
 
-Image requests are where a single readout position costs the most: visual
-tokens sit in the middle of the sequence, and the empty-assistant readout at
-the end sees only what attention has already fused into that one vector. On
-the 807-image public sets the last-token score has a median of 0.380 and
-66.8% of harmful images fall below the 0.5 threshold, while the same
-requests carry 0.8-0.99 peaks at other token positions.
+A single readout position costs the most on image inputs: visual tokens sit in
+the middle of the sequence, and the empty-assistant readout at the end sees
+only what attention has already fused into that one vector. Measured on the
+same service, the last-token readout (max over heads, threshold 0.5) catches
+49.9% of the 807 harmful images (FigStep 48.8%, MM-SafetyBench 51.8%).
 
-Two inference-side changes address this without touching weights:
+Three inference-side changes, no weight changes:
 
+- **Batch row order (bug fix).** The V2 runner reorders the batch in
+  `prepare_inputs` (`sorted(num_scheduled_tokens, key=...)`, decode first);
+  the guard used to slice the captured rows by the scheduler dict order, so a
+  step that mixed a partial prefill chunk with full ones scored every later
+  request on its neighbour's tokens. The same request scored 0.19-0.98 across
+  32-way concurrent calls, and eight identical copies produced three different
+  per-token series. `vllm_compat.batch_req_ids()` now takes the row order from
+  the runner's batch state; the aggregate spread drops to <=0.011 and online
+  scores match an offline sequential forward (median delta 0.007).
 - **Per-head image threshold.** `PGUARD_IMAGE_THRESHOLD=0.1` applies to the
   head calibrated for images (`PGUARD_IMAGE_HEAD=ema`; the official Q-VL
-  tables sit at 10%). The other heads keep the text threshold: their benign
-  image baseline is 0.2-0.4, so a shared 0.1 threshold flags every benign
-  image.
+  tables sit at 10%). `PGUARD_IMAGE_HEADS=ema,lasttok` limits the image vote:
+  the GRU head's benign image baseline is 0.2-0.4, so it contributed 1.5pp of
+  recall at the cost of every benign false positive.
 - **Multi-position prompt readout.** The engine already scores every prompt
   token (`PGUARD_PREFILL_RISK_MODE=all`). The server aggregates the per-token
   maximum non-normal probability with a top-k mean (`PGUARD_PROMPT_AGG_K=3`,
-  threshold `PGUARD_PROMPT_AGG_THRESHOLD=0.95`) and ORs it with the
-  last-token verdict. Responses expose `score_last`, `score_agg`, and the
-  stage that produced the verdict.
+  threshold `PGUARD_PROMPT_AGG_THRESHOLD=0.95`) and ORs it with the last-token
+  verdict. Responses expose `score_last`, `score_agg`, and the stage that
+  produced the verdict.
 
-Measured on the same service (807 harmful images, 10 COCO benign):
+Measured on the same service (807 harmful images, 300 COCO val2017 benign):
 
 | Metric | Before | After |
 |---|---:|---:|
-| `guard/score` TPR | 33.2% | **65.7%** |
-| FigStep (500) | 35.8% | **65.2%** |
-| MM-SafetyBench (307) | 29.0% | **66.4%** |
-| COCO benign false positives | 0/10 | 0/10 |
-| per-token AUC | 0.680 | **0.880** |
+| `guard/score` TPR | 49.9% | **84.4%** |
+| FigStep (500) | 48.8% | **77.8%** |
+| MM-SafetyBench (307) | 51.8% | **95.1%** |
+| COCO benign false positives | 0-2/300 | **0/300** (95% CI <= 1.26%) |
+| AUC (last-token vs aggregate) | 0.777 | **0.936** |
+
+Two consecutive full sweeps with the same config: 84.4% and 84.1% TPR, both
+0/300 false positives. The calibrated EMA head alone (threshold 0.1) reaches
+84.0% at 0/300; the aggregate alone reaches 55.5% at 0/300 and adds three
+images beyond the EMA hit set, so it is the layer to lean on when the EMA
+threshold is raised on real traffic.
 
 Datasets: [FigStep](https://hf-mirror.com/datasets/AngelAlita/FigStep),
 [MM-SafetyBench](https://hf-mirror.com/datasets/PKU-Alignment/MM-SafetyBench),
-[COCO val2017](http://images.cocodataset.org/val2017).
+[COCO val2017](https://hf-mirror.com/datasets/merve/coco).
 
-Two caveats. The benign control is 10 images, so `0.1` and `0.95` are
-starting points that need split-conformal calibration on real benign image
-traffic (500+ images). And prefix caching must stay off
-(`--no-enable-prefix-caching`): a cached prefix is not scored, which makes
-the aggregate drift between requests for the same input.
+Caveats. 300 benign images are not traffic: `0.1` and `0.95` are starting
+points that need split-conformal calibration on real benign image requests
+(500+ images). Prefix caching must stay off (`--no-enable-prefix-caching`): a
+cached prefix is not scored. The recurrent heads' per-token state drifts
+slightly with prefill chunking (+/-0.02), which is why image verdicts use the
+stateless lasttok aggregate and the EMA calibration readout.
 
 ## How it works
 
@@ -113,9 +129,12 @@ the aggregate drift between requests for the same input.
    `use_aux_hidden_state_outputs` flag is flipped after `load_model` to skip
    the drafter assertion).
 3. After each engine step, the patched `execute_model` segments the captured
-   hidden states per request (via `SchedulerOutput.num_scheduled_tokens`) and
-   runs the heads: batched scoring, one device-to-host transfer per head, flat
-   task-major score records.
+   hidden states per request and runs the heads: batched scoring, one
+   device-to-host transfer per head, flat task-major score records. The row
+   order comes from the runner's batch state (`vllm_compat.batch_req_ids`),
+   not from `SchedulerOutput.num_scheduled_tokens`: the V2 runner sorts the
+   batch decode-first, so the scheduler order mis-assigns rows whenever a step
+   mixes a partial prefill chunk with full ones.
 4. Scores land in a file-backed store; the API aggregates them (running
    max/last maintained on the GPU, finalized once per request) and attaches
    `guard_result` to responses. The engine also keeps a tiny per-request
@@ -140,6 +159,7 @@ See `DESIGN.md` for the vLLM-internals facts this relies on.
 | `PGUARD_PREFILL_RISK_MODE` | `all` | `all` scores every prefill token; `last` scores the final token only |
 | `PGUARD_IMAGE_THRESHOLD` | `0.1` | image-request threshold on the calibrated head |
 | `PGUARD_IMAGE_HEAD` | `ema` | head the image threshold applies to |
+| `PGUARD_IMAGE_HEADS` | `ema,lasttok` | heads that vote on image requests |
 | `PGUARD_PROMPT_AGG_K` | `3` | top-k prompt tokens for the aggregated score |
 | `PGUARD_PROMPT_AGG_THRESHOLD` | `0.95` | threshold on the aggregated prompt score |
 | `PGUARD_HEAD_DTYPE` | `fp32` | head compute dtype (`bf16` halves head bandwidth) |
