@@ -46,7 +46,9 @@ changes:
   `PGUARD_IMAGE_HEADS=ema,lasttok` keeps the recurrent GRU head out of the
   image vote, its benign baseline is 0.2-0.4);
 - multi-position prompt readout (`PGUARD_PROMPT_AGG_K=3`, threshold 0.95)
-  ORed with the last-token verdict.
+  ORed with the last-token verdict; the stateless head is the one that scores
+  every prompt token (the recurrent heads fold the prefill into one state, so
+  upstream's per-token `prefill_risk_mode=all` max is not ported yet).
 
 Same-service measurement on 807 harmful images and 300 COCO benign images:
 TPR 49.9% -> 84.4% (FigStep 48.8% -> 77.8%, MM-SafetyBench 51.8% -> 95.1%),

@@ -86,11 +86,14 @@ Three inference-side changes, no weight changes:
   leaves threshold selection to the application. `PGUARD_IMAGE_HEADS=ema,lasttok`
   limits the image vote: the GRU head's benign image baseline is 0.2-0.4, so
   it contributed 1.5pp of recall at the cost of every benign false positive.
-- **Multi-position prompt readout.** The engine already scores every prompt
-  token (`PGUARD_PREFILL_RISK_MODE=all`). The server aggregates the per-token
+- **Multi-position prompt readout.** The stateless head scores every prompt
+  token (`PGUARD_PREFILL_RISK_MODE=all`); the server aggregates the per-token
   maximum non-normal probability with a top-k mean (`PGUARD_PROMPT_AGG_K=3`,
   threshold `PGUARD_PROMPT_AGG_THRESHOLD=0.95`) and ORs it with the last-token
-  verdict. Responses expose `score_last`, `score_agg`, and the stage that
+  verdict. The recurrent heads fold the prefill into a single final state and
+  do not feed the aggregate: upstream's seq/cfc variants have a
+  `prefill_risk_mode=all` that takes a per-token max, which this port does not
+  emit yet. Responses expose `score_last`, `score_agg`, and the stage that
   produced the verdict.
 
 Measured on the same service (807 harmful images, 300 COCO val2017 benign):
